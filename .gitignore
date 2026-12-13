@@ -1,4 +1,15 @@
 node_modules
 .next
-.env.local
+.env*
+!.env.example
+*.tsbuildinfo
 .vercel
+
+# Local deployment and credentials
+*.pem
+*.key
+*.p12
+*.pfx
+client_secret_*.json
+credentials.json
+service-account*.json

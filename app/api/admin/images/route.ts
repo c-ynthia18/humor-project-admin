@@ -1,7 +1,83 @@
+import { requestOrigin } from "@/lib/request-origin";
 import { NextRequest, NextResponse } from "next/server";
 import { verifyAdmin } from "@/lib/require-admin";
 import { adminClient } from "@/lib/supabase/admin";
-export async function GET() { if (!await verifyAdmin()) return NextResponse.json({ error: "Forbidden" }, { status: 403 }); const db = adminClient(); const { data: folders, error } = await db.storage.from("memes").list("", { limit: 100 }); if (error) return NextResponse.json({ error: error.message }, { status: 400 }); const nested = await Promise.all((folders ?? []).map(async (folder) => { const { data } = await db.storage.from("memes").list(folder.name, { limit: 100 }); return (data ?? []).filter((file) => file.id).map((file) => ({ path: `${folder.name}/${file.name}`, url: db.storage.from("memes").getPublicUrl(`${folder.name}/${file.name}`).data.publicUrl })); })); return NextResponse.json({ images: nested.flat() }); }
-export async function POST(request: NextRequest) { if (!await verifyAdmin()) return NextResponse.json({ error: "Forbidden" }, { status: 403 }); const form = await request.formData(); const file = form.get("file"); if (!(file instanceof File) || !file.type.startsWith("image/")) return NextResponse.json({ error: "Choose an image file." }, { status: 400 }); const extension = file.name.split(".").pop() || "png"; const path = `admin/${crypto.randomUUID()}.${extension}`; const { error } = await adminClient().storage.from("memes").upload(path, file, { contentType: file.type }); return error ? NextResponse.json({ error: error.message }, { status: 400 }) : NextResponse.json({ path }, { status: 201 }); }
-export async function PATCH(request: NextRequest) { if (!await verifyAdmin()) return NextResponse.json({ error: "Forbidden" }, { status: 403 }); const body = await request.json().catch(() => null) as { from?: string; to?: string } | null; if (!body?.from || !body?.to) return NextResponse.json({ error: "Original and new paths are required." }, { status: 400 }); const { error } = await adminClient().storage.from("memes").move(body.from, body.to); return error ? NextResponse.json({ error: error.message }, { status: 400 }) : NextResponse.json({ ok: true }); }
-export async function DELETE(request: NextRequest) { if (!await verifyAdmin()) return NextResponse.json({ error: "Forbidden" }, { status: 403 }); const path = new URL(request.url).searchParams.get("path"); if (!path) return NextResponse.json({ error: "An image path is required." }, { status: 400 }); const { error } = await adminClient().storage.from("memes").remove([path]); return error ? NextResponse.json({ error: error.message }, { status: 400 }) : NextResponse.json({ ok: true }); }
+import { imagePath } from "@/lib/admin-records";
+
+const fail = (error: string, status = 400) => NextResponse.json({ error }, { status });
+const formats: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
+const validPath = (path: unknown): path is string => typeof path === "string" && path.length <= 1024 && imagePath.test(path);
+const sameOrigin = (request: NextRequest) => request.headers.get("origin") === requestOrigin(request);
+
+async function readImage(request: NextRequest) {
+  const form = await request.formData().catch(() => null);
+  const file = form?.get("file");
+  if (!(file instanceof File) || !Object.hasOwn(formats, file.type) || !file.size || file.size > 4 * 1024 * 1024) throw new Error("Choose a JPG, PNG, or WebP up to 4 MB.");
+  const bytes = Buffer.from(await file.slice(0, 16).arrayBuffer());
+  const matches = file.type === "image/png" ? bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))
+    : file.type === "image/jpeg" ? bytes.subarray(0, 3).equals(Buffer.from("ffd8ff", "hex"))
+    : bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP";
+  if (!matches) throw new Error("The file content does not match its image format.");
+  return { file, path: form?.get("path") };
+}
+
+export async function GET(request: NextRequest) {
+  if (!await verifyAdmin()) return fail("Superadmin access required.", 403);
+  const storage = adminClient().storage.from("memes");
+  try {
+    const images = [];
+    let cursor: string | undefined;
+    do {
+      const { data, error } = await storage.listV2({
+        cursor, limit: 100, with_delimiter: false, sortBy: { column: "created_at", order: "desc" },
+      }, { cache: "no-store", signal: request.signal });
+      if (error) throw error;
+      for (const file of data.objects) {
+        const path = file.key ?? file.name;
+        images.push({ path, url: storage.getPublicUrl(path).data.publicUrl, updatedAt: file.updated_at });
+      }
+      if (data.hasNext && (!data.nextCursor || data.nextCursor === cursor)) throw new Error("Storage did not return the next image page.");
+      cursor = data.hasNext ? data.nextCursor : undefined;
+    } while (cursor);
+    return NextResponse.json({ images }, { headers: { "Cache-Control": "private, no-store" } });
+  } catch (error) { return fail(error instanceof Error ? error.message : "Could not list storage images.", 500); }
+}
+
+export async function POST(request: NextRequest) {
+  if (!sameOrigin(request) || !await verifyAdmin()) return fail("Superadmin access required.", 403);
+  try {
+    const { file } = await readImage(request);
+    const path = `admin/${crypto.randomUUID()}.${formats[file.type]}`;
+    const { data, error } = await adminClient().storage.from("memes").upload(path, file, { contentType: file.type, cacheControl: "0" });
+    return error ? fail(error.message) : NextResponse.json({ path: data.path }, { status: 201 });
+  } catch (error) { return fail(error instanceof Error ? error.message : "Invalid image."); }
+}
+
+export async function PATCH(request: NextRequest) {
+  if (!sameOrigin(request) || !await verifyAdmin()) return fail("Superadmin access required.", 403);
+  try {
+    const { file, path } = await readImage(request);
+    if (!validPath(path)) return fail("Choose a valid image.");
+    const storage = adminClient().storage.from("memes");
+    const { data: existing, error: lookup } = await storage.info(path);
+    if (lookup || !existing) return fail(lookup?.message ?? "Image not found.", 404);
+    const extension = path.split(".").at(-1)?.toLowerCase();
+    if (formats[file.type] !== extension && !(file.type === "image/jpeg" && extension === "jpeg")) return fail("Use the same image format when replacing a file.");
+    const { data, error } = await storage.update(path, file, { contentType: file.type, cacheControl: "0" });
+    return error ? fail(error.message) : NextResponse.json({ path: data.path });
+  } catch (error) { return fail(error instanceof Error ? error.message : "Invalid image."); }
+}
+
+export async function DELETE(request: NextRequest) {
+  if (!sameOrigin(request) || !await verifyAdmin()) return fail("Superadmin access required.", 403);
+  const path = request.nextUrl.searchParams.get("path");
+  if (!validPath(path)) return fail("Choose a valid image.");
+  const db = adminClient();
+  const { count, error: lookup } = await db.from("generations").select("id", { count: "exact", head: true }).eq("image_path", path);
+  if (lookup) return fail(lookup.message, 500);
+  if (count) return fail("This image is linked to generated media. Detach it from those records before deleting it.", 409);
+  const { data, error } = await db.storage.from("memes").remove([path]);
+  if (error) return fail(error.message);
+  if (!data?.length) return fail("That image no longer exists.", 404);
+  return NextResponse.json({ path });
+}

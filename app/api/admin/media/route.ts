@@ -1,4 +1,6 @@
-import { NextRequest, NextResponse } from "next/server";
-import { verifyAdmin } from "@/lib/require-admin";
-import { adminClient } from "@/lib/supabase/admin";
-export async function POST(request: NextRequest) { const user = await verifyAdmin(); if (!user) return NextResponse.json({ error: "Forbidden" }, { status: 403 }); const body = await request.json().catch(() => null) as { caption?: unknown; prompt?: unknown } | null; const caption = typeof body?.caption === "string" ? body.caption.trim() : ""; const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : ""; if (!caption || !prompt) return NextResponse.json({ error: "Caption and prompt are required." }, { status: 400 }); const db = adminClient(); const { data, error } = await db.from("generations").insert({ creator_id: user.id, caption: caption.slice(0, 500), prompt: prompt.slice(0, 280), model: "admin-manual" }).select("id, creator_id, caption, prompt, image_path, created_at").single(); if (error) return NextResponse.json({ error: error.message }, { status: 400 }); return NextResponse.json({ media: { ...data, score: 0, imageUrl: null } }, { status: 201 }); }
+import { NextRequest } from "next/server";
+import { GET as list, POST as create } from "../records/[table]/route";
+
+const context = { params: Promise.resolve({ table: "generations" }) };
+export function GET(request: NextRequest) { return list(request, context); }
+export function POST(request: NextRequest) { return create(request, context); }
