@@ -8,6 +8,7 @@ const fail = (error: string, status = 400) => NextResponse.json({ error }, { sta
 const formats: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
 const validPath = (path: unknown): path is string => typeof path === "string" && path.length <= 1024 && imagePath.test(path);
 const sameOrigin = (request: NextRequest) => request.headers.get("origin") === requestOrigin(request);
+const currentObjects = { with_delimiter: false, noncurrentVersions: "exclude", deleteMarkers: "exclude" } as const;
 
 async function readImage(request: NextRequest) {
   const form = await request.formData().catch(() => null);
@@ -29,7 +30,7 @@ export async function GET(request: NextRequest) {
     let cursor: string | undefined;
     do {
       const { data, error } = await storage.listV2({
-        cursor, limit: 100, with_delimiter: false, sortBy: { column: "created_at", order: "desc" },
+        ...currentObjects, cursor, limit: 100, sortBy: { column: "created_at", order: "desc" },
       }, { cache: "no-store", signal: request.signal });
       if (error) throw error;
       for (const file of data.objects) {
@@ -69,15 +70,23 @@ export async function PATCH(request: NextRequest) {
 }
 
 export async function DELETE(request: NextRequest) {
-  if (!sameOrigin(request) || !await verifyAdmin()) return fail("Superadmin access required.", 403);
+  if (!sameOrigin(request)) return fail("Request origin is invalid.", 403);
+  if (!await verifyAdmin()) return fail("Superadmin access required.", 403);
   const path = request.nextUrl.searchParams.get("path");
   if (!validPath(path)) return fail("Choose a valid image.");
   const db = adminClient();
   const { count, error: lookup } = await db.from("generations").select("id", { count: "exact", head: true }).eq("image_path", path);
-  if (lookup) return fail(lookup.message, 500);
+  if (lookup || count === null) return fail(lookup?.message ?? "Could not verify whether this image is in use.", 500);
   if (count) return fail("This image is linked to generated media. Detach it from those records before deleting it.", 409);
-  const { data, error } = await db.storage.from("memes").remove([path]);
+  const storage = db.storage.from("memes");
+  const { data, error } = await storage.remove([path]);
   if (error) return fail(error.message);
+  const { data: remaining, error: verification } = await storage.listV2({
+    ...currentObjects, prefix: path, exactMatch: true, limit: 1,
+  }, { cache: "no-store" });
+  if (verification) return fail("Could not verify that the image was deleted. Refresh the Image Library to check.", 502);
+  if (remaining.objects.length) return fail("Storage still lists this image. The deletion could not be confirmed.", 502);
   if (!data?.length) return fail("That image no longer exists.", 404);
-  return NextResponse.json({ path });
+  if (!data.some(file => file.name === path)) return fail("Storage did not confirm deleting this image. Refresh the Image Library to check.", 502);
+  return NextResponse.json({ path }, { headers: { "Cache-Control": "private, no-store" } });
 }

@@ -6,6 +6,8 @@ import { useEffect, useState } from "react";
 type ImageItem = { path: string; url: string; updatedAt: string };
 const accept = "image/jpeg,image/png,image/webp";
 const endpoint = "/api/admin/images";
+const pageSize = 12;
+const lastPage = (count: number) => Math.max(0, Math.ceil(count / pageSize) - 1);
 
 async function request(url: string, options?: RequestInit) {
   const response = await fetch(url, { cache: "no-store", ...options });
@@ -33,8 +35,16 @@ export default function ImageManager() {
     setFailed(false);
     setMessage("");
     try {
-      if (method === "DELETE") await request(endpoint + "?path=" + encodeURIComponent(path ?? ""), { method });
-      else if (file) {
+      if (method === "DELETE") {
+        const data = await request(endpoint + "?path=" + encodeURIComponent(path ?? ""), { method });
+        if (data.path !== path) throw new Error("The server did not confirm which image was deleted.");
+        const remaining = images.filter(image => image.path !== path);
+        setImages(remaining);
+        setPage(current => Math.min(current, lastPage(remaining.length)));
+        setMessage("Image deleted.");
+        return;
+      }
+      if (file) {
         const form = new FormData();
         form.set("file", file);
         if (path) form.set("path", path);
@@ -42,8 +52,8 @@ export default function ImageManager() {
       }
       const data = await request(endpoint);
       setImages(data.images);
-      setPage(current => !method || method === "POST" ? 0 : Math.min(current, Math.max(0, Math.ceil(data.images.length / 12) - 1)));
-      setMessage(method === "DELETE" ? "Image deleted." : method === "PATCH" ? "Image replaced." : method === "POST" ? "Image uploaded." : "");
+      setPage(current => !method || method === "POST" ? 0 : Math.min(current, lastPage(data.images.length)));
+      setMessage(method === "PATCH" ? "Image replaced." : method === "POST" ? "Image uploaded." : "");
     } catch (error) {
       setFailed(true);
       setMessage(error instanceof Error ? error.message : "Image operation failed.");
@@ -65,7 +75,7 @@ export default function ImageManager() {
     {message && <p role={failed ? "alert" : "status"} className="mt-3 text-sm">{message}</p>}
     {loading ? <p className="mt-4">Loading images…</p> : !images.length && !failed ? <p className="mt-4">No images yet.</p> : null}
     <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-      {images.slice(page * 12, (page + 1) * 12).map(image =>
+      {images.slice(page * pageSize, (page + 1) * pageSize).map(image =>
         <article key={image.path} className="overflow-hidden rounded-xl border border-[#d5c586] bg-white">
           <img loading="lazy" src={image.url + "?v=" + encodeURIComponent(image.updatedAt ?? "")} alt={image.path} className="aspect-square w-full object-cover" />
           <div className="space-y-2 p-3 text-xs"><p className="break-all">{image.path}</p>
@@ -81,10 +91,10 @@ export default function ImageManager() {
           </div>
         </article>)}
     </div>
-    {images.length > 12 && <div className="mt-4 flex items-center gap-4 text-sm">
+    {images.length > pageSize && <div className="mt-4 flex items-center gap-4 text-sm">
       <button disabled={!page || saving} className="underline disabled:opacity-50" onClick={() => setPage(page - 1)}>Previous</button>
-      <span>{page * 12 + 1}–{Math.min((page + 1) * 12, images.length)} of {images.length}</span>
-      <button disabled={(page + 1) * 12 >= images.length || saving} className="underline disabled:opacity-50" onClick={() => setPage(page + 1)}>Next</button>
+      <span>{page * pageSize + 1}–{Math.min((page + 1) * pageSize, images.length)} of {images.length}</span>
+      <button disabled={page === lastPage(images.length) || saving} className="underline disabled:opacity-50" onClick={() => setPage(page + 1)}>Next</button>
     </div>}
   </section>;
 }
