@@ -9,6 +9,7 @@ const formats: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png
 const validPath = (path: unknown): path is string => typeof path === "string" && path.length <= 1024 && imagePath.test(path);
 const sameOrigin = (request: NextRequest) => request.headers.get("origin") === requestOrigin(request);
 const currentObjects = { with_delimiter: false, noncurrentVersions: "exclude", deleteMarkers: "exclude" } as const;
+const protectedImage = "Used by AI media. Clear or replace the Image field on each linked AI media record, then refresh the Image Library before deleting.";
 
 async function readImage(request: NextRequest) {
   const form = await request.formData().catch(() => null);
@@ -24,7 +25,8 @@ async function readImage(request: NextRequest) {
 
 export async function GET(request: NextRequest) {
   if (!await verifyAdmin()) return fail("Superadmin access required.", 403);
-  const storage = adminClient().storage.from("memes");
+  const db = adminClient();
+  const storage = db.storage.from("memes");
   try {
     const images = [];
     let cursor: string | undefined;
@@ -40,7 +42,23 @@ export async function GET(request: NextRequest) {
       if (data.hasNext && (!data.nextCursor || data.nextCursor === cursor)) throw new Error("Storage did not return the next image page.");
       cursor = data.hasNext ? data.nextCursor : undefined;
     } while (cursor);
-    return NextResponse.json({ images }, { headers: { "Cache-Control": "private, no-store" } });
+    const linkedPaths = new Set<string>();
+    if (request.nextUrl.searchParams.get("includeUsage") === "true" && images.length) {
+      const pageSize = 500;
+      let offset = 0;
+      while (true) {
+        const { data, error } = await db.from("generations").select("image_path")
+          .not("image_path", "is", null).order("id").range(offset, offset + pageSize - 1)
+          .abortSignal(request.signal);
+        if (error) throw new Error("Could not check which images are used by AI media.");
+        if (!data.length) break;
+        for (const { image_path } of data) linkedPaths.add(image_path);
+        offset += data.length;
+      }
+    }
+    return NextResponse.json({
+      images: images.map(image => ({ ...image, linkedToMedia: linkedPaths.has(image.path) })),
+    }, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) { return fail(error instanceof Error ? error.message : "Could not list storage images.", 500); }
 }
 
@@ -77,7 +95,7 @@ export async function DELETE(request: NextRequest) {
   const db = adminClient();
   const { count, error: lookup } = await db.from("generations").select("id", { count: "exact", head: true }).eq("image_path", path);
   if (lookup || count === null) return fail(lookup?.message ?? "Could not verify whether this image is in use.", 500);
-  if (count) return fail("This image is linked to generated media. Detach it from those records before deleting it.", 409);
+  if (count) return fail(protectedImage, 409);
   const storage = db.storage.from("memes");
   const { data, error } = await storage.remove([path]);
   if (error) return fail(error.message);

@@ -3,9 +3,10 @@
 "use client";
 import { useEffect, useState } from "react";
 
-type ImageItem = { path: string; url: string; updatedAt: string };
+type ImageItem = { path: string; url: string; updatedAt: string; linkedToMedia: boolean };
 const accept = "image/jpeg,image/png,image/webp";
 const endpoint = "/api/admin/images";
+const listing = endpoint + "?includeUsage=true";
 const pageSize = 12;
 const lastPage = (count: number) => Math.max(0, Math.ceil(count / pageSize) - 1);
 
@@ -24,7 +25,7 @@ export default function ImageManager() {
   const [page, setPage] = useState(0);
   useEffect(() => {
     let current = true;
-    request(endpoint).then(data => { if (current) setImages(data.images); })
+    request(listing).then(data => { if (current) setImages(data.images); })
       .catch(error => { if (current) { setFailed(true); setMessage(error.message); } })
       .finally(() => { if (current) setLoading(false); });
     return () => { current = false; };
@@ -50,7 +51,7 @@ export default function ImageManager() {
         if (path) form.set("path", path);
         await request(endpoint, { method, body: form });
       }
-      const data = await request(endpoint);
+      const data = await request(listing);
       setImages(data.images);
       setPage(current => !method || method === "POST" ? 0 : Math.min(current, lastPage(data.images.length)));
       setMessage(method === "PATCH" ? "Image replaced." : method === "POST" ? "Image uploaded." : "");
@@ -86,8 +87,10 @@ export default function ImageManager() {
                 if (file) void change("PATCH", file, image.path);
               }} />
             </label>
-            <button disabled={saving} onClick={() => { if (confirm("Delete this image permanently?")) void change("DELETE", undefined, image.path); }}
-              className="font-bold text-red-900 underline">Delete image</button>
+            {image.linkedToMedia
+              ? <p className="text-red-900"><strong>Used by AI media.</strong> Clear or replace the Image field on each linked AI media record, then refresh images to enable deletion.</p>
+              : <button disabled={saving} onClick={() => { if (confirm("Delete this image permanently?")) void change("DELETE", undefined, image.path); }}
+                  className="font-bold text-red-900 underline">Delete image</button>}
           </div>
         </article>)}
     </div>
